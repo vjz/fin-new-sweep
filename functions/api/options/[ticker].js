@@ -2,6 +2,7 @@ const PROVIDER_UA = 'Mozilla/5.0 fin-new-sweep options endpoint';
 
 const TTL = {
   options: 5 * 60,
+  staleOptions: 6 * 60 * 60,
   blocked: 15 * 60,
 };
 
@@ -72,7 +73,11 @@ async function fetchProviderAuth() {
   const crumbRes = await fetch('https://query1.finance.yahoo.com/v1/test/getcrumb', {
     headers: { cookie, 'user-agent': PROVIDER_UA },
   });
-  if (!crumbRes.ok) throw new Error(`Options auth ${crumbRes.status}`);
+  if (!crumbRes.ok) {
+    const err = new Error(`Options auth ${crumbRes.status}`);
+    err.status = crumbRes.status;
+    throw err;
+  }
   const crumb = (await crumbRes.text()).trim();
   if (!crumb || crumb.startsWith('{')) throw new Error('Options auth unavailable');
   return { cookie, crumb };
@@ -256,6 +261,7 @@ export async function onRequestGet(context) {
   if (!ticker) return json({ success: false, error: 'ticker required' }, { status: 400 });
 
   const cacheKey = `options:activity:${ticker}:v3`;
+  const staleCacheKey = `options:activity:${ticker}:stale:v1`;
   const cached = await kvGet(env, cacheKey);
   if (cached) {
     try {
@@ -268,10 +274,24 @@ export async function onRequestGet(context) {
   try {
     const data = await buildOptionsActivity(ticker, env);
     await kvPut(env, cacheKey, JSON.stringify(data), TTL.options);
+    await kvPut(env, staleCacheKey, JSON.stringify(data), TTL.staleOptions);
     return json({ ...data, cache: 'miss' });
   } catch (err) {
     if ([403, 429, 500, 502, 503, 504].includes(err.status)) {
       await kvPut(env, 'options:blocked_until', String(Date.now() + TTL.blocked * 1000), TTL.blocked);
+    }
+    const stale = await kvGet(env, staleCacheKey);
+    if (stale) {
+      try {
+        return json({
+          ...JSON.parse(stale),
+          cache: 'stale',
+          warning: 'Options refresh temporarily unavailable; showing last known data.',
+          refreshError: err.message || 'upstream unavailable',
+        });
+      } catch {
+        // Ignore bad stale cache and return the live error.
+      }
     }
     return uncachedJson({
       success: false,
